@@ -381,6 +381,53 @@ def test_secret_masking(caplog):
     assert ret == {}
 
 
+@pytest.mark.skipolddriver
+def test_unknown_error_masks_headers_and_url(caplog, monkeypatch):
+    """SNOW-3675590: the "Hanging?" ERROR must not print raw headers or URL."""
+    from snowflake.connector.logging_utils.filters import (
+        DISABLE_LOG_SECRET_MASKING_ENV,
+    )
+
+    # Opt out of the logger-level masking filter so only the call-site masking
+    # in _handle_unknown_error is exercised.
+    monkeypatch.setenv(DISABLE_LOG_SECRET_MASKING_ENV, "true")
+
+    connection = mock_connection()
+    connection.errorhandler = Mock(return_value=None)
+
+    rest = SnowflakeRestful(
+        host="testaccount.snowflakecomputing.com", port=443, connection=connection
+    )
+
+    session_token = "_Y1ZNETTn5/qfUWj3Jedb"
+    signature = "bgqQwoXwxzuD2GJfagRg7VOS8hzNr3QLT7rhS8OFRLQ"
+    default_parameters = {
+        "method": "POST",
+        "full_url": f"https://testaccount.snowflakecomputing.com/?sig={signature}",
+        "headers": {"Authorization": f'Snowflake Token="{session_token}"'},
+        "data": "{}",
+    }
+
+    def fake_request_exec(**kwargs):
+        return None
+
+    rest._request_exec = fake_request_exec
+
+    with caplog.at_level(logging.ERROR):
+        rest.fetch(timeout=10, **default_parameters)
+
+    assert "Failed to get the response. Hanging?" in caplog.text
+    assert session_token not in caplog.text
+    assert signature not in caplog.text
+
+    # the error handed to the connection's errorhandler carries the masked url
+    error_values = [c[0][3] for c in connection.errorhandler.call_args_list]
+    messages = [str(v.get("msg", "")) for v in error_values if isinstance(v, dict)]
+    hanging = [m for m in messages if "Failed to get the response. Hanging?" in m]
+    assert hanging
+    assert all(signature not in m for m in hanging)
+
+
 def test_retry_connection_reset_error(caplog):
     connection = mock_connection()
     connection.errorhandler = Mock(return_value=None)
