@@ -33,6 +33,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 
 from . import errors, proxy
+from ._host_util import normalize_host
 from ._query_context_cache import QueryContextCache
 from .auth import (
     FIRST_PARTY_AUTHENTICATORS,
@@ -890,6 +891,20 @@ class SnowflakeConnection:
 
     @staticmethod
     def setup_ocsp_privatelink(app, hostname) -> None:
+        # The connector no longer calls this: OCSPServer derives the PrivateLink
+        # OCSP cache URL per connection (SNOW-3675581). Kept for callers that
+        # set it explicitly, behind the same gate OCSPServer uses, so only a
+        # genuine Snowflake PrivateLink host can drive the process-wide URL, and
+        # the URL is built from the normalized host the gate judged.
+        from .ocsp_snowflake import OCSPServer
+
+        if not OCSPServer._is_privatelink_host(hostname):
+            logger.debug(
+                "OCSP Cache Server is not updated, not a PrivateLink host: %s",
+                hostname,
+            )
+            return
+        hostname = normalize_host(hostname)
         SnowflakeConnection.OCSP_ENV_LOCK.acquire()
         ocsp_cache_server = f"http://ocsp.{hostname}/ocsp_response_cache.json"
         os.environ["SF_OCSP_RESPONSE_CACHE_SERVER_URL"] = ocsp_cache_server
@@ -915,17 +930,16 @@ class SnowflakeConnection:
         )
         logger.debug("REST API object was created: %s:%s", self.host, self.port)
 
+        # The PrivateLink OCSP cache URL is now derived per-connection inside
+        # OCSPServer from this connection's hostname (SNOW-3675581); the driver
+        # does not write SF_OCSP_RESPONSE_CACHE_SERVER_URL to the process
+        # environment. An operator-set value is still honored (and takes
+        # precedence) -- log it if present.
         if "SF_OCSP_RESPONSE_CACHE_SERVER_URL" in os.environ:
             logger.debug(
                 "Custom OCSP Cache Server URL found in environment - %s",
                 os.environ["SF_OCSP_RESPONSE_CACHE_SERVER_URL"],
             )
-
-        if self.host.endswith(".privatelink.snowflakecomputing.com"):
-            SnowflakeConnection.setup_ocsp_privatelink(self.application, self.host)
-        else:
-            if "SF_OCSP_RESPONSE_CACHE_SERVER_URL" in os.environ:
-                del os.environ["SF_OCSP_RESPONSE_CACHE_SERVER_URL"]
 
         if self._session_parameters is None:
             self._session_parameters = {}

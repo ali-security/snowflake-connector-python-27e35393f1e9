@@ -93,6 +93,81 @@ def test_connect_with_service_name(mock_post_requests):
     assert fake_connector().service_name == "FAKE_SERVICE_NAME"
 
 
+@pytest.mark.skipolddriver
+def test_privatelink_connect_does_not_write_ocsp_url_to_environment(
+    mock_post_requests, monkeypatch
+):
+    """SNOW-3675581: opening a connection to a PrivateLink host must not publish
+    an OCSP cache URL derived from that host into the process-global
+    SF_OCSP_RESPONSE_CACHE_SERVER_URL, where every other connection in the
+    process would pick it up. The URL is derived per connection instead."""
+    monkeypatch.setenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL", "placeholder")
+    monkeypatch.delenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL")
+
+    fake_connector(host="account.us-east-1.privatelink.snowflakecomputing.com")
+
+    assert "SF_OCSP_RESPONSE_CACHE_SERVER_URL" not in os.environ
+
+
+@pytest.mark.skipolddriver
+def test_connect_keeps_operator_ocsp_cache_url(mock_post_requests, monkeypatch):
+    """SNOW-3675581: an operator-set SF_OCSP_RESPONSE_CACHE_SERVER_URL is
+    trusted, process-wide configuration; opening a connection must neither
+    remove nor overwrite it."""
+    operator_url = "http://ocsp.operator.example/ocsp_response_cache.json"
+    monkeypatch.setenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL", operator_url)
+
+    fake_connector()
+    assert os.environ["SF_OCSP_RESPONSE_CACHE_SERVER_URL"] == operator_url
+
+    fake_connector(host="account.us-east-1.privatelink.snowflakecomputing.com")
+    assert os.environ["SF_OCSP_RESPONSE_CACHE_SERVER_URL"] == operator_url
+
+
+@pytest.mark.skipolddriver
+@pytest.mark.parametrize(
+    "hostname",
+    [
+        "evil.example#.privatelink.snowflakecomputing.com",
+        "other.example x.privatelink.snowflakecomputing.com",
+        "evil.example/.privatelink.snowflakecomputing.com",
+        "acct.privatelink.snowflakecomputing.com.unrelated.example",
+        "acct.us-east-1.snowflakecomputing.com",
+    ],
+)
+def test_setup_ocsp_privatelink_rejects_non_privatelink_host(monkeypatch, hostname):
+    """SNOW-3675581: the retained SnowflakeConnection.setup_ocsp_privatelink
+    helper only lets a genuine Snowflake PrivateLink host drive the process-wide
+    OCSP cache URL; any other host leaves the environment untouched."""
+    from snowflake.connector.connection import SnowflakeConnection
+
+    monkeypatch.setenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL", "placeholder")
+    monkeypatch.delenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL")
+
+    SnowflakeConnection.setup_ocsp_privatelink("app", hostname)
+
+    assert "SF_OCSP_RESPONSE_CACHE_SERVER_URL" not in os.environ
+
+
+@pytest.mark.skipolddriver
+def test_setup_ocsp_privatelink_uses_normalized_privatelink_host(monkeypatch):
+    """A genuine PrivateLink host still sets the process-wide OCSP cache URL when
+    the helper is called explicitly, built from the normalized host."""
+    from snowflake.connector.connection import SnowflakeConnection
+
+    monkeypatch.setenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL", "placeholder")
+    monkeypatch.delenv("SF_OCSP_RESPONSE_CACHE_SERVER_URL")
+
+    SnowflakeConnection.setup_ocsp_privatelink(
+        "app", "TESTACCOUNT.US-EAST-1.PRIVATELINK.snowflakecomputing.com"
+    )
+
+    assert (
+        os.environ["SF_OCSP_RESPONSE_CACHE_SERVER_URL"]
+        == "http://ocsp.testaccount.us-east-1.privatelink.snowflakecomputing.com/ocsp_response_cache.json"
+    )
+
+
 @pytest.mark.skip(reason="Mock doesn't work as expected.")
 @patch("snowflake.connector.network.SnowflakeRestful._post_request")
 def test_connection_ignore_exception(mockSnowflakeRestfulPostRequest):
