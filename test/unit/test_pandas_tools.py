@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -328,3 +329,142 @@ def test_write_pandas_auto_create_drops_bound_table_name(fake_df):
     assert drops[0]["params"] == (f'"{table_name}"',)
     assert len(drops) == 2
     assert not _statements(cursor, "ALTER TABLE")
+
+
+@pytest.fixture
+def mock_cursor(monkeypatch) -> _FakeServerCursor:
+    monkeypatch.setattr(pandas_tools, "pandas", _FAKE_PANDAS)
+    return _FakeServerCursor(_FakeDataFrame([], []), validate_identifiers=False)
+
+
+@pytest.fixture
+def mock_connection(mock_cursor) -> _FakeConnection:
+    return _FakeConnection(mock_cursor)
+
+
+def _get_executed_sqls(cursor: _FakeServerCursor) -> list[str]:
+    return [sql for sql, _ in cursor.executed]
+
+
+def _fake_df(cursor: _FakeServerCursor, columns: list[str]) -> _FakeDataFrame:
+    df = _FakeDataFrame(columns, [(1,) * len(columns)])
+    # let the fake server infer the schema of this DataFrame
+    cursor.df = df
+    return df
+
+
+@pytest.mark.unit
+class TestWritePandasSqlQuoting:
+    """SNOW-3833768: column names must not be interpolated as raw SQL."""
+
+    def test_unquoted_identifier_rejects_sql_metacharacters(self):
+        from snowflake.connector import ProgrammingError
+        from snowflake.connector.pandas_tools import _sql_column_identifier
+
+        with pytest.raises(ProgrammingError, match="Invalid unquoted identifier"):
+            _sql_column_identifier("x INT) AS SELECT 1 --", quote_identifiers=False)
+        with pytest.raises(ProgrammingError, match="Invalid unquoted identifier"):
+            _sql_column_identifier('a"b', quote_identifiers=False)
+        assert _sql_column_identifier("ok_col$1", quote_identifiers=False) == "ok_col$1"
+
+    def test_quoted_identifier_escapes_internal_quotes(self):
+        from snowflake.connector.pandas_tools import _sql_column_identifier
+
+        assert _sql_column_identifier('a"b', quote_identifiers=True) == '"a""b"'
+        assert (
+            _sql_column_identifier("x INT) AS SELECT 1 --", quote_identifiers=True)
+            == '"x INT) AS SELECT 1 --"'
+        )
+
+    @patch(
+        "snowflake.connector.pandas_tools._create_temp_stage", return_value="tmp_stage"
+    )
+    def test_copy_sql_quotes_parquet_path_with_internal_quotes(
+        self, mock_stage, mock_connection, mock_cursor
+    ):
+        df = _fake_df(mock_cursor, ['a"b'])
+        write_pandas(mock_connection, df, "test_table", quote_identifiers=True)
+
+        copy_sql = next(s for s in _get_executed_sqls(mock_cursor) if "COPY INTO" in s)
+        assert '$1:"a""b"' in copy_sql
+        assert '$1:"a"b"' not in copy_sql
+        assert '("a""b")' in copy_sql
+
+    @patch(
+        "snowflake.connector.pandas_tools._create_temp_stage", return_value="tmp_stage"
+    )
+    def test_copy_sql_always_quotes_parquet_path_when_unquoted_aliases(
+        self, mock_stage, mock_connection, mock_cursor
+    ):
+        df = _fake_df(mock_cursor, ["ab"])
+        write_pandas(mock_connection, df, "test_table", quote_identifiers=False)
+
+        copy_sql = next(s for s in _get_executed_sqls(mock_cursor) if "COPY INTO" in s)
+        assert '$1:"ab"' in copy_sql
+        assert "(ab)" in copy_sql
+        assert '("ab")' not in copy_sql
+
+    @patch(
+        "snowflake.connector.pandas_tools._create_temp_stage", return_value="tmp_stage"
+    )
+    def test_quote_identifiers_false_rejects_injection_column_before_execute(
+        self, mock_stage, mock_connection, mock_cursor
+    ):
+        df = _fake_df(mock_cursor, ["x INT) AS SELECT * FROM secrets --"])
+        with pytest.raises(ProgrammingError, match="Invalid unquoted identifier"):
+            write_pandas(
+                mock_connection,
+                df,
+                "test_table",
+                quote_identifiers=False,
+                auto_create_table=True,
+            )
+        assert _get_executed_sqls(mock_cursor) == []
+
+    @pytest.mark.parametrize("auto_create_table", [True, False])
+    @pytest.mark.parametrize("overwrite", [True, False])
+    def test_quote_identifiers_false_injection_column_never_reaches_sql(
+        self, mock_connection, mock_cursor, auto_create_table, overwrite
+    ):
+        # every statement that interpolates the column list (CREATE TABLE, COPY INTO
+        # column list and the $1: parquet path) is reachable with these flags
+        df = _fake_df(mock_cursor, ["name", f"x INT); {INJECTED_SQL}; --"])
+        with pytest.raises(
+            ProgrammingError,
+            match=re.escape(f"Invalid unquoted identifier 'x INT); {INJECTED_SQL}; --'"),
+        ):
+            write_pandas(
+                mock_connection,
+                df,
+                "test_table",
+                quote_identifiers=False,
+                auto_create_table=auto_create_table,
+                overwrite=overwrite,
+            )
+        # rejected before the temp stage is created or any data is uploaded
+        assert _get_executed_sqls(mock_cursor) == []
+
+    def test_quote_identifiers_true_injection_column_stays_one_identifier(
+        self, mock_connection, mock_cursor
+    ):
+        column = f'x" NUMBER); {INJECTED_SQL}; --'
+        quoted = '"' + column.replace('"', '""') + '"'
+        df = _fake_df(mock_cursor, ["name", column])
+
+        success, nchunks, nrows, _ = write_pandas(
+            mock_connection,
+            df,
+            "test_table",
+            quote_identifiers=True,
+            auto_create_table=True,
+        )
+
+        assert success and nchunks == 1 and nrows == 1
+        sqls = _get_executed_sqls(mock_cursor)
+        create_sql = next(s for s in sqls if s.startswith("CREATE  TABLE"))
+        assert f'("name" NUMBER(38,0), {quoted} NUMBER(38,0))' in create_sql
+        copy_sql = next(s for s in sqls if s.startswith("COPY INTO"))
+        assert f'("name",{quoted})' in copy_sql
+        assert f'$1:"name"::NUMBER(38,0),$1:{quoted}::NUMBER(38,0)' in copy_sql
+        for sql in sqls:
+            assert INJECTED_SQL not in sql.replace(quoted, ""), sql
